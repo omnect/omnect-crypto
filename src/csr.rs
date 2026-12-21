@@ -1,8 +1,10 @@
-use crate::CaRights;
+use crate::{CaRights, Error};
 use anyhow::Result;
 use log::debug;
 use std::collections::HashSet;
-use x509_parser::asn1_rs::{oid, Any, DerParser, Error, Oid, Sequence, SequenceIterator, Set};
+use x509_parser::asn1_rs::{
+    oid, Any, DerParser, Error as Asn1Error, Oid, Sequence, SequenceIterator, Set,
+};
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 use x509_parser::oid_registry::OID_PKCS9_EXTENSION_REQUEST;
 use x509_parser::prelude::FromDer;
@@ -68,7 +70,7 @@ pub(crate) fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
     let (_, csr) = Sequence::from_der(csr)?;
     let (_, info) = Sequence::from_der(&csr.content)?;
     // version, subject, public key, attributes
-    let fields = info.der_sequence_of::<Any, Error>()?;
+    let fields = info.der_sequence_of::<Any, Asn1Error>()?;
     let attributes = fields.get(3).map_or(&[][..], |field| field.data);
 
     let mut requests = vec![];
@@ -77,7 +79,7 @@ pub(crate) fn extension_request_values(csr: &[u8]) -> Result<Vec<usize>> {
         let (values, oid) = Oid::from_der(&attribute.content)?;
         if oid == OID_PKCS9_EXTENSION_REQUEST || oid == OID_MS_EXTENSION_REQUEST {
             let (_, values) = Set::from_der(values)?;
-            requests.push(values.der_set_of::<Any, Error>()?.len());
+            requests.push(values.der_set_of::<Any, Asn1Error>()?.len());
         }
     }
     Ok(requests)
@@ -100,7 +102,7 @@ pub(crate) struct Requested {
 pub(crate) fn append_defaults(
     cert_builder: &mut openssl::x509::X509Builder,
     requested: &Requested,
-) -> Result<()> {
+) -> Result<(), openssl::error::ErrorStack> {
     use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
 
     if !requested.basic_constraints {
@@ -119,8 +121,8 @@ fn copy_san(
     san: &x509_parser::extensions::SubjectAlternativeName,
     critical: bool,
     context: &openssl::x509::X509v3Context,
-) -> Result<openssl::x509::X509Extension> {
-    anyhow::ensure!(
+) -> Result<openssl::x509::X509Extension, Error> {
+    ensure_input!(
         !san.general_names.is_empty(),
         "CSR has an empty subject alternative name extension"
     );
@@ -131,7 +133,7 @@ fn copy_san(
     for item in san.general_names.iter() {
         let unsupported = match item {
             GeneralName::DNSName(name) => {
-                anyhow::ensure!(
+                ensure_input!(
                     is_valid_dns_name(name),
                     "CSR has an invalid entry in the subject alternative name: DNS name {name:?}"
                 );
@@ -144,7 +146,7 @@ fn copy_san(
                 } else if let Ok(octets) = <[u8; 16]>::try_from(*ip) {
                     octets.into()
                 } else {
-                    anyhow::bail!(
+                    bail_input!(
                         "CSR has an invalid entry in the subject alternative name: IP address with {} bytes",
                         ip.len()
                     );
@@ -154,7 +156,7 @@ fn copy_san(
             }
             // The parser reports an undecodable name as `Invalid`.
             GeneralName::Invalid(tag, _) => {
-                anyhow::bail!(
+                bail_input!(
                     "CSR has an invalid entry in the subject alternative name: GeneralName type {}",
                     tag.0
                 );
@@ -167,18 +169,16 @@ fn copy_san(
             GeneralName::URI(uri) => format!("URI {uri:?}"),
             GeneralName::RegisteredID(oid) => format!("registeredID {}", oid_to_string(oid)),
         };
-        anyhow::bail!(
-            "CSR has an unsupported entry in the subject alternative name: {unsupported}"
-        );
+        bail_input!("CSR has an unsupported entry in the subject alternative name: {unsupported}");
     }
-    Ok(out.build(context)?)
+    out.build(context).map_err(Error::internal)
 }
 
 fn copy_key_usage(
     ku: &x509_parser::extensions::KeyUsage,
     critical: bool,
-) -> Result<openssl::x509::X509Extension> {
-    anyhow::ensure!(
+) -> Result<openssl::x509::X509Extension, Error> {
+    ensure_input!(
         ku.flags & KNOWN_KEY_USAGES != 0,
         "CSR has a key usage extension without a known usage"
     );
@@ -213,13 +213,13 @@ fn copy_key_usage(
     if ku.non_repudiation() {
         out.non_repudiation();
     }
-    Ok(out.build()?)
+    out.build().map_err(Error::internal)
 }
 
 fn copy_basic_constraints(
     bc: &x509_parser::extensions::BasicConstraints,
     critical: bool,
-) -> Result<openssl::x509::X509Extension> {
+) -> Result<openssl::x509::X509Extension, Error> {
     let mut out = openssl::x509::extension::BasicConstraints::new();
     if critical {
         out.critical();
@@ -229,18 +229,18 @@ fn copy_basic_constraints(
     if bc.ca {
         out.ca().pathlen(0);
     }
-    Ok(out.build()?)
+    out.build().map_err(Error::internal)
 }
 
 fn copy_extended_key_usage(
     eku: &x509_parser::extensions::ExtendedKeyUsage,
     critical: bool,
-) -> Result<openssl::x509::X509Extension> {
-    anyhow::ensure!(
+) -> Result<openssl::x509::X509Extension, Error> {
+    ensure_input!(
         !eku.ocsp_signing && !eku.any,
         "CSR requests a forbidden extended key usage (OCSPSigning or anyExtendedKeyUsage)"
     );
-    anyhow::ensure!(
+    ensure_input!(
         eku.other.is_empty(),
         "CSR requests an unsupported extended key usage: {}",
         eku.other
@@ -249,7 +249,7 @@ fn copy_extended_key_usage(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    anyhow::ensure!(
+    ensure_input!(
         eku.client_auth
             || eku.code_signing
             || eku.email_protection
@@ -276,7 +276,7 @@ fn copy_extended_key_usage(
     if eku.time_stamping {
         out.time_stamping();
     }
-    Ok(out.build()?)
+    out.build().map_err(Error::internal)
 }
 
 /// Copies the supported extensions of a CSR. If it does not request a CA
@@ -291,17 +291,21 @@ pub(crate) fn copy_extensions(
     cert_builder: &mut openssl::x509::X509Builder,
     ca_cert: &openssl::x509::X509,
     ca_rights: CaRights,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), Error> {
     let mut requested = Requested::default();
     let mut seen_oids = HashSet::new();
     for ext in extensions.iter() {
-        let ext_der = ext.to_der()?;
-        let (_, ext) = x509_parser::extensions::X509Extension::from_der(&ext_der)
-            .map_err(|err| anyhow::anyhow!("CSR has an extension that cannot be parsed: {err}"))?;
+        let ext_der = ext.to_der().map_err(Error::internal)?;
+        let (_, ext) =
+            x509_parser::extensions::X509Extension::from_der(&ext_der).map_err(|err| {
+                Error::InvalidInput(anyhow::anyhow!(
+                    "CSR has an extension that cannot be parsed: {err}"
+                ))
+            })?;
         debug!("Extension OID: {}", ext.oid);
         debug!("  Critical: {}", ext.critical);
         // RFC 5280 allows each extension only once.
-        anyhow::ensure!(
+        ensure_input!(
             seen_oids.insert(ext.oid.as_bytes().to_vec()),
             "CSR has the extension {} more than once",
             oid_to_string(&ext.oid)
@@ -328,13 +332,13 @@ pub(crate) fn copy_extensions(
                 copy_extended_key_usage(eku, ext.critical)?
             }
             ParsedExtension::ParseError { error } => {
-                anyhow::bail!(
+                bail_input!(
                     "CSR has an extension {} that cannot be parsed: {error}",
                     oid_to_string(&ext.oid)
                 );
             }
             _ => {
-                anyhow::ensure!(
+                ensure_input!(
                     !ext.critical,
                     "CSR has a critical extension {} that is not supported",
                     oid_to_string(&ext.oid)
@@ -343,10 +347,12 @@ pub(crate) fn copy_extensions(
                 continue;
             }
         };
-        cert_builder.append_extension(copy)?;
+        cert_builder
+            .append_extension(copy)
+            .map_err(Error::internal)?;
     }
 
-    anyhow::ensure!(
+    ensure_input!(
         ca_rights == CaRights::Allow
             || !(requested.ca || requested.key_cert_sign || requested.crl_sign),
         "CSR requests CA rights (CA:TRUE, keyCertSign or cRLSign), but the caller does not allow them"
@@ -357,9 +363,9 @@ pub(crate) fn copy_extensions(
         return Ok(());
     }
     // RFC 5280 allows keyCertSign only together with CA:TRUE.
-    anyhow::ensure!(
+    ensure_input!(
         !requested.key_cert_sign,
         "CSR requests the key usage keyCertSign without the basic constraint CA:TRUE"
     );
-    append_defaults(cert_builder, &requested)
+    append_defaults(cert_builder, &requested).map_err(Error::internal)
 }
