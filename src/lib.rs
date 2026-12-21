@@ -288,7 +288,7 @@ impl Crypto {
         add_extensions(&mut cert_builder)?;
         let created_cert = self.sign(cert_builder).map_err(Error::Internal)?;
         // A new certificate can be for any use, so no purpose.
-        let Some((reason, _)) = self
+        let Some((reason, depth)) = self
             .verify_result(&created_cert, None)
             .map_err(Error::Internal)?
         else {
@@ -298,7 +298,7 @@ impl Crypto {
         // The input sets only the names and the checked extensions of the new
         // certificate, so any other failure comes from the CA chain or the
         // arguments of the caller.
-        if NAME_ERRORS.contains(&reason.as_raw()) {
+        if depth == 0 && NAME_ERRORS.contains(&reason.as_raw()) {
             Err(Error::InvalidInput(err))
         } else {
             Err(Error::Internal(err))
@@ -2068,6 +2068,32 @@ mod tests {
         assert_err(
             try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
             "CSR has a public key that cannot be read",
+        );
+    }
+
+    #[test]
+    fn name_of_ca_certificate_that_chain_does_not_allow_is_internal_error() {
+        // permitted subtree DNS:a.de
+        let name_constraints =
+            critical_extension("nameConstraints", b"\x30\x0a\xa0\x08\x30\x06\x82\x04a.de");
+        let root = root_with(vec![name_constraints]);
+        let root_cert = &root.ca_cert_stack()[0];
+        let mut exts = intermediate_extensions();
+        exts.push(san_with_dns_names(&["b.de"]));
+        let (key, cert) = issue(
+            root_cert.subject_name(),
+            root.ca_key(),
+            "Intermediate",
+            &tomorrow(),
+            exts,
+        );
+        let chain = [cert.to_pem().unwrap(), root_cert.to_pem().unwrap()].concat();
+        let ca = crate::Crypto::new(&key.private_key_to_pem_pkcs8().unwrap(), &chain).unwrap();
+
+        let err = internal(ca.create_cert_for_cn(&public_key(&rsa_key(2048)), "Device", 1));
+        assert!(
+            err.to_string().contains("permitted subtree violation"),
+            "{err}"
         );
     }
 }
