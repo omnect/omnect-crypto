@@ -296,8 +296,9 @@ impl Crypto {
         };
         let err = verify_error(reason);
         // The input sets only the names and the checked extensions of the new
-        // certificate, so any other failure comes from the CA chain or the
-        // arguments of the caller.
+        // certificate, so other failures come from the CA chain, the arguments
+        // of the caller, or an OpenSSL limit, e.g. on the work of the name
+        // constraints check, which a CSR with very many names can reach.
         if depth == 0 && NAME_ERRORS.contains(&reason.as_raw()) {
             Err(Error::InvalidInput(err))
         } else {
