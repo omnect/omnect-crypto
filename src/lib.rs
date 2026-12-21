@@ -358,8 +358,10 @@ impl Crypto {
     /// this purpose check, and basicConstraints CA:TRUE alone does not make
     /// it fail.
     ///
-    /// A failure at `cert` is [`Error::InvalidInput`], a failure at a CA
-    /// certificate of the chain is [`Error::Internal`].
+    /// OpenSSL reports a failure at a depth of the chain: at `cert` it is
+    /// [`Error::InvalidInput`], above it [`Error::Internal`]. Some failures of
+    /// the CA chain come at the depth of `cert`, e.g. a chain that requires an
+    /// explicit policy.
     pub fn verify_cert(&self, cert: &[u8]) -> Result<(), Error> {
         let cert = openssl::x509::X509::from_pem(cert)
             .map_err(|err| Error::invalid_input(err, "certificate is not valid PEM"))?;
