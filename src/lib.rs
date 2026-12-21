@@ -65,6 +65,18 @@ impl std::error::Error for Error {
 
 static OPENSSL_INIT_ONCE: Once = Once::new();
 
+/// Verification errors about a name of the checked certificate that the name
+/// constraints of the CA chain do not allow or cannot read.
+const NAME_ERRORS: [std::ffi::c_int; 3] = [
+    openssl_sys::X509_V_ERR_PERMITTED_VIOLATION,
+    openssl_sys::X509_V_ERR_EXCLUDED_VIOLATION,
+    openssl_sys::X509_V_ERR_UNSUPPORTED_NAME_SYNTAX,
+];
+
+fn verify_error(reason: openssl::x509::X509VerifyResult) -> anyhow::Error {
+    anyhow::anyhow!("couldn't verify certificate against ca chain, reason: {reason}")
+}
+
 const MIN_RSA_BITS: u32 = 2048;
 const MIN_SECURITY_BITS: i32 = 128;
 
@@ -237,7 +249,7 @@ impl Crypto {
         }
         subject_name
             .append_entry_by_text("CN", cn)
-            .map_err(|err| Error::invalid_input(err, "CN is not valid"))?;
+            .map_err(|err| Error::invalid_input(err, "CN must have 1 to 64 characters"))?;
         self.build_cert(pub_key, &subject_name.build(), days, |builder| {
             append_defaults(builder, &Requested::default()).map_err(Error::internal)
         })
@@ -276,8 +288,21 @@ impl Crypto {
         add_extensions(&mut cert_builder)?;
         let created_cert = self.sign(cert_builder).map_err(Error::Internal)?;
         // A new certificate can be for any use, so no purpose.
-        self.verify(&created_cert, None)?;
-        Ok(created_cert)
+        let Some((reason, _)) = self
+            .verify_result(&created_cert, None)
+            .map_err(Error::Internal)?
+        else {
+            return Ok(created_cert);
+        };
+        let err = verify_error(reason);
+        // The input sets only the names and the checked extensions of the new
+        // certificate, so any other failure comes from the CA chain or the
+        // arguments of the caller.
+        if NAME_ERRORS.contains(&reason.as_raw()) {
+            Err(Error::InvalidInput(err))
+        } else {
+            Err(Error::Internal(err))
+        }
     }
 
     fn cert_builder(
@@ -329,27 +354,21 @@ impl Crypto {
     /// client authentication: OpenSSL's purpose `sslclient` must accept each
     /// certificate of the chain, the CA certificates included. A certificate
     /// without extended key usage, key usage or Netscape cert type passes
-    /// this purpose check. A CA certificate passes as client certificate.
+    /// this purpose check, and basicConstraints CA:TRUE alone does not make
+    /// it fail.
     ///
     /// A failure at `cert` is [`Error::InvalidInput`], a failure at a CA
     /// certificate of the chain is [`Error::Internal`].
     pub fn verify_cert(&self, cert: &[u8]) -> Result<(), Error> {
         let cert = openssl::x509::X509::from_pem(cert)
             .map_err(|err| Error::invalid_input(err, "certificate is not valid PEM"))?;
-        self.verify(&cert, Some(openssl::x509::X509PurposeId::SSL_CLIENT))
-    }
-
-    fn verify(
-        &self,
-        cert: &openssl::x509::X509Ref,
-        purpose: Option<openssl::x509::X509PurposeId>,
-    ) -> Result<(), Error> {
-        let (reason, depth) = match self.verify_result(cert, purpose) {
-            Ok(None) => return Ok(()),
-            Ok(Some(failure)) => failure,
-            Err(err) => return Err(Error::Internal(err)),
+        let Some((reason, depth)) = self
+            .verify_result(&cert, Some(openssl::x509::X509PurposeId::SSL_CLIENT))
+            .map_err(Error::Internal)?
+        else {
+            return Ok(());
         };
-        let err = anyhow::anyhow!("couldn't verify certificate against ca chain, reason: {reason}");
+        let err = verify_error(reason);
         // The chain has no certificates from the caller, so each one above
         // `cert` is a CA certificate.
         if depth == 0 {
@@ -522,6 +541,14 @@ mod tests {
         key: &openssl::rsa::Rsa<openssl::pkey::Private>,
         subject_name: &openssl::x509::X509NameRef,
     ) -> Vec<u8> {
+        self_signed_ca_with(key, subject_name, vec![])
+    }
+
+    fn self_signed_ca_with(
+        key: &openssl::rsa::Rsa<openssl::pkey::Private>,
+        subject_name: &openssl::x509::X509NameRef,
+        exts: Vec<openssl::x509::X509Extension>,
+    ) -> Vec<u8> {
         let serial_number = openssl::bn::BigNum::from_u32(1).unwrap();
         let serial_number_asn = openssl::asn1::Asn1Integer::from_bn(&serial_number).unwrap();
         let not_before = openssl::asn1::Asn1Time::days_from_now(0).unwrap();
@@ -563,6 +590,9 @@ mod tests {
         cert_builder
             .append_extension(authority_key_identifier)
             .unwrap();
+        for ext in exts {
+            cert_builder.append_extension(ext).unwrap();
+        }
         cert_builder
             .sign(&pkey, openssl::hash::MessageDigest::sha256())
             .unwrap();
@@ -1938,6 +1968,106 @@ mod tests {
         assert_err(
             try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
             "public key cannot be encoded",
+        );
+    }
+
+    /// A CA with a self-signed certificate that has `exts`.
+    fn root_with(exts: Vec<openssl::x509::X509Extension>) -> crate::Crypto {
+        let key = test_key();
+        let cert = self_signed_ca_with(&key, &name(&[("CN", "Root")]), exts);
+        crate::Crypto::new(&key.private_key_to_pem().unwrap(), &cert).unwrap()
+    }
+
+    #[test]
+    fn verify_cert_checks_client_auth_of_root() {
+        let ca = root_with(vec![extension("extendedKeyUsage", SERVER_AUTH)]);
+        let leaf = leaf_of(&ca, &tomorrow(), vec![]);
+        let err = internal(ca.verify_cert(&leaf));
+        assert!(
+            format!("{err:#}").starts_with("CA certificate at depth 1 fails the check"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn verify_cert_rejects_leaf_of_other_ca() {
+        let other_ca = ca_with_subject(&name(&[("CN", "Other CA")]));
+        let leaf = leaf_of(&other_ca, &tomorrow(), vec![]);
+        let err = invalid_input(test_ca().verify_cert(&leaf));
+        assert!(
+            err.to_string()
+                .contains("unable to get local issuer certificate"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn verify_cert_rejects_broken_signature() {
+        let leaf = leaf_of(&test_ca(), &tomorrow(), vec![]);
+        let mut der = openssl::x509::X509::from_pem(&leaf)
+            .unwrap()
+            .to_der()
+            .unwrap();
+        *der.last_mut().unwrap() ^= 1;
+        let leaf = openssl::x509::X509::from_der(&der).unwrap();
+        let err = invalid_input(test_ca().verify_cert(&leaf.to_pem().unwrap()));
+        assert!(
+            err.to_string().contains("certificate signature failure"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_name_that_ca_chain_does_not_allow() {
+        // permitted subtree DNS:a.de
+        let name_constraints =
+            critical_extension("nameConstraints", b"\x30\x0a\xa0\x08\x30\x06\x82\x04a.de");
+        let ca = root_with(vec![name_constraints]);
+        let csr = |name| csr_with(vec![san_with_dns_names(&[name])]);
+
+        try_sign_csr(&ca, csr("a.de"), crate::CaRights::Deny).unwrap();
+        assert_err(
+            try_sign_csr(&ca, csr("b.de"), crate::CaRights::Deny),
+            "permitted subtree violation",
+        );
+    }
+
+    #[test]
+    fn failed_check_of_new_certificate_is_internal_error() {
+        // requireExplicitPolicy:0, and a new certificate has no policy
+        let policy_constraints = critical_extension("policyConstraints", b"\x30\x03\x80\x01\x00");
+        let mut exts = intermediate_extensions();
+        exts.push(policy_constraints);
+        let ca = intermediate_with(&tomorrow(), exts);
+        let err = internal(ca.create_cert_for_cn(&public_key(&rsa_key(2048)), "Device", 1));
+        assert!(err.to_string().contains("no explicit policy"), "{err}");
+
+        // a certificate that is valid for 0 days has expired at once
+        let err = internal(test_ca().create_cert_for_cn(&public_key(&rsa_key(2048)), "Device", 0));
+        assert!(err.to_string().contains("expired"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cn_with_invalid_length() {
+        let pub_key = public_key(&rsa_key(2048));
+        for cn in [String::new(), "a".repeat(65)] {
+            let err = invalid_input(test_ca().create_cert_for_cn(&pub_key, &cn, 1));
+            assert_eq!(err.to_string(), "CN must have 1 to 64 characters");
+        }
+        test_ca()
+            .create_cert_for_cn(&pub_key, &"a".repeat(64), 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_csr_with_unknown_key_algorithm() {
+        let algorithm = der(0x30, &[b"\x06\x03\x88\x37\x01"]);
+        let key = der(0x30, &[&algorithm, b"\x03\x02\x00\x00"]);
+        let csr = encode_csr_with_key(b"\x30\x00", &key, b"\xa0\x00");
+
+        assert_err(
+            try_sign_csr(&test_ca(), csr, crate::CaRights::Deny),
+            "CSR has a public key that cannot be read",
         );
     }
 }
