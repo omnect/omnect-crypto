@@ -185,10 +185,13 @@ impl Crypto {
     /// Signs the key of `csr` with the subject and the supported extensions of
     /// `csr`. The signature of `csr` is not checked.
     ///
-    /// It is an error if the subject equals the subject of a CA certificate in
-    /// the chain, or if the key is an RSA key with less than 2048 bits or
-    /// another key with less than 128 security bits, or a key that cannot be
-    /// encoded, e.g. an EC key at the point at infinity.
+    /// It is an error if a subject value has a control character (Unicode
+    /// category Cc, e.g. NUL, LF or U+0085), or is no string and its attribute
+    /// is not x500UniqueIdentifier. It is also an error if the subject equals
+    /// the subject of a CA certificate in the chain, or if the key is an RSA
+    /// key with less than 2048 bits or another key with less than 128 security
+    /// bits, or a key that cannot be encoded, e.g. an EC key at the point at
+    /// infinity.
     ///
     /// Two subjects are equal if OpenSSL's name compare says so, or if they
     /// have the same attribute types in the same order and the values are
@@ -198,7 +201,7 @@ impl Crypto {
     /// - There is no full case folding. Each character is lowercased on its
     ///   own, so e.g. `ß` and `ss` are different.
     /// - Only the characters that RFC 4518 maps to nothing are removed, not
-    ///   every character of the Unicode category Cc or Cf.
+    ///   every character of the Unicode category Cf.
     /// - The values of a multi-valued RDN are compared in their order, not as
     ///   a set.
     /// - Letters from other scripts that look the same, e.g. Cyrillic `а` and
@@ -267,6 +270,8 @@ impl Crypto {
         pub_key
             .public_key_to_der()
             .map_err(|err| Error::invalid_input(err, "public key cannot be encoded"))?;
+
+        check_subject_values(subject_name)?;
 
         // A certificate with the subject of a CA can stand in for that CA:
         // verifiers take it as self-issued, which pathlen does not count,
@@ -443,6 +448,40 @@ impl Crypto {
 
     pub fn get_csr_builder(&self) -> Result<openssl::x509::X509ReqBuilder> {
         Self::get_csr_builder_from_key_and_cert(&self.ca_key, self.ca_cert()?)
+    }
+}
+
+// A reader that stops at NUL or a line break sees another name than the
+// verifier, e.g. the name of another device.
+fn check_subject_values(subject_name: &openssl::x509::X509NameRef) -> Result<(), Error> {
+    for entry in subject_name.entries() {
+        match entry.data().to_string() {
+            Ok(value) => ensure_input!(
+                !value.chars().any(char::is_control),
+                "subject {} has a control character",
+                attribute_name(entry.object())
+            ),
+            // A value that is no string does not convert to UTF-8. A reader
+            // that copies its bytes still takes them as text, so only the
+            // attribute that is a BIT STRING by definition can have one.
+            Err(_) => ensure_input!(
+                entry.object().nid() == openssl::nid::Nid::X500UNIQUEIDENTIFIER,
+                "subject {} is not a string",
+                attribute_name(entry.object())
+            ),
+        }
+    }
+    Ok(())
+}
+
+// The OID comes from the CSR, so it is formatted here: the `Display` of
+// `Asn1ObjectRef` can cut a long OID and keep the NUL that ends its C string.
+fn attribute_name(object: &openssl::asn1::Asn1ObjectRef) -> String {
+    match object.nid().short_name() {
+        Ok(name) if object.nid() != openssl::nid::Nid::UNDEF => name.to_string(),
+        _ => csr::oid_to_string(&x509_parser::asn1_rs::Oid::new(
+            object.to_owned().as_slice().into(),
+        )),
     }
 }
 
@@ -2060,6 +2099,83 @@ mod tests {
         test_ca()
             .create_cert_for_cn(&pub_key, &"a".repeat(64), 1)
             .unwrap();
+    }
+
+    fn assert_control_character(result: Result<openssl::x509::X509, crate::Error>) {
+        let err = invalid_input(result);
+        assert_eq!(err.to_string(), "subject CN has a control character");
+    }
+
+    #[test]
+    fn rejects_cn_with_control_character() {
+        let pub_key = public_key(&rsa_key(2048));
+        for cn in ["dev1\0x", "dev1\nx", "\tdev1", "dev1\u{7F}", "dev1\u{85}x"] {
+            assert_control_character(test_ca().create_cert_for_cn(&pub_key, cn, 1));
+        }
+        test_ca().create_cert_for_cn(&pub_key, "Édge 1", 1).unwrap();
+    }
+
+    #[test]
+    fn rejects_csr_subject_with_control_character() {
+        use openssl::asn1::Asn1Type;
+        for (value, ty) in [
+            ("dev1\0x", Asn1Type::UTF8STRING),
+            ("dev1\0x", Asn1Type::PRINTABLESTRING),
+            // UTF-16BE of "d\0"
+            ("\0d\0\0", Asn1Type::BMPSTRING),
+        ] {
+            let mut subject = openssl::x509::X509NameBuilder::new().unwrap();
+            subject
+                .append_entry_by_nid_with_type(openssl::nid::Nid::COMMONNAME, value, ty)
+                .unwrap();
+            let csr = csr_with_subject(&subject.build(), vec![]);
+            assert_control_character(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
+        }
+    }
+
+    fn subject_with_cn(tag: u8, value: &[u8]) -> Vec<u8> {
+        subject_with(b"\x55\x04\x03", tag, value)
+    }
+
+    fn subject_with(oid: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+        let entry = der(0x30, &[&der(0x06, &[oid]), &der(tag, &[value])]);
+        der(0x30, &[&der(0x31, &[&entry])])
+    }
+
+    #[test]
+    fn names_unknown_attribute_by_oid() {
+        // 1.3.10 followed by 37 times .1: its dotted text has 80 characters.
+        let oid = [b"\x2b\x0a".as_slice(), &[1; 37]].concat();
+        let csr = encode_csr(&subject_with(&oid, 0x0c, b"a\x01"), b"\xa0\x00");
+        let err = invalid_input(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
+        assert_eq!(
+            err.to_string(),
+            format!("subject 1.3.10{} has a control character", ".1".repeat(37))
+        );
+    }
+
+    #[test]
+    fn rejects_cn_that_is_no_string() {
+        for (tag, value) in [
+            (0x03, b"\x00dev2\x00x".as_slice()),
+            (0x03, b"\x00dev2"),
+            (0x07, b"dev2"),
+            (0x1d, b"dev2"),
+        ] {
+            let csr = encode_csr(&subject_with_cn(tag, value), b"\xa0\x00");
+            let err = invalid_input(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
+            assert_eq!(
+                err.to_string(),
+                "subject CN is not a string",
+                "tag {tag:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_t61_cn_with_c1_control() {
+        let csr = encode_csr(&subject_with_cn(0x14, b"dev1\x85"), b"\xa0\x00");
+        assert_control_character(try_sign_csr(&test_ca(), csr, crate::CaRights::Deny));
     }
 
     #[test]
